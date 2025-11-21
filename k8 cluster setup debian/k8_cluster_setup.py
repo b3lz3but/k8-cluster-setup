@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import psutil
 import ipaddress
+import signal
+import time
 from datetime import datetime
 from subprocess import run, CalledProcessError
 from typing import Dict, Optional
@@ -14,6 +16,22 @@ from typing import Dict, Optional
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s]: %(message)s"
 )
+
+# Global flag for graceful shutdown
+shutdown_requested = False
+
+
+def signal_handler(signum, frame):
+    """Handle shutdown signals gracefully"""
+    global shutdown_requested
+    shutdown_requested = True
+    logging.warning(f"Received signal {signum}. Initiating graceful shutdown...")
+    sys.exit(1)
+
+
+# Register signal handlers
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
 
 
 class K8sSetupError(Exception):
@@ -48,12 +66,15 @@ def run_command(
     command: str, suppress_output: bool = False, retries: int = 3, timeout: int = 300
 ) -> str:
     """
-    Run shell command with retry logic and timeout
+    Run shell command with retry logic and exponential backoff
     Returns command output if successful
-    Raises CalledProcessError after all retries fail
+    Raises K8sSetupError after all retries fail
     """
-    if not isinstance(command, str) or ";" in command:
-        raise ValueError("Invalid command format")
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("Invalid command: must be a non-empty string")
+
+    if shutdown_requested:
+        raise K8sSetupError("Shutdown requested, aborting command execution")
 
     for attempt in range(retries):
         try:
@@ -66,18 +87,36 @@ def run_command(
                 stderr=subprocess.PIPE,
                 timeout=timeout,
             )
-            if not suppress_output:
+            if not suppress_output and result.stdout:
                 logging.info(result.stdout)
             return result.stdout.strip()
+
         except CalledProcessError as e:
-            logging.error(f"Command failed: {e.stderr}")
+            logging.error(f"Command failed (exit {e.returncode}): {e.stderr}")
             if attempt < retries - 1:
-                logging.warning(f"Retrying ({attempt + 2}/{retries})...")
+                wait_time = 2 ** attempt
+                logging.warning(f"Retrying in {wait_time}s ({attempt + 2}/{retries})...")
+                time.sleep(wait_time)
             else:
-                raise K8sSetupError(f"Command failed after {retries} attempts")
+                raise K8sSetupError(f"Command failed after {retries} attempts: {command}")
+
+        except subprocess.TimeoutExpired:
+            logging.error(f"Command timed out after {timeout}s: {command}")
+            if attempt < retries - 1:
+                wait_time = 2 ** attempt
+                logging.warning(f"Retrying in {wait_time}s...")
+                time.sleep(wait_time)
+            else:
+                raise K8sSetupError(f"Command timed out after {retries} attempts")
+
         except Exception as e:
             logging.critical(f"Unexpected error: {str(e)}")
-            raise K8sSetupError(f"Unexpected error: {str(e)}")
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+            else:
+                raise K8sSetupError(f"Unexpected error: {str(e)}")
+
+    return ""
 
 
 def check_system_requirements() -> None:
@@ -117,18 +156,36 @@ def backup_kubernetes_config() -> Optional[str]:
 
 def install_prerequisites():
     """Install Kubernetes prerequisites"""
+    logging.info("Installing Kubernetes prerequisites...")
+
     commands = [
-        "apt-get update && apt-get install -y apt-transport-https curl",
-        "curl -s https://packages.cloud.google.com/apt/doc/apt-key.gpg | apt-key add -",
-        "echo 'deb https://apt.kubernetes.io/ kubernetes-xenial main' > /etc/apt/sources.list.d/kubernetes.list",
+        # Install required packages
+        "apt-get update && apt-get install -y apt-transport-https ca-certificates curl gpg",
+
+        # Create keyrings directory
+        "mkdir -p -m 755 /etc/apt/keyrings",
+
+        # Add Kubernetes signing key (new method, apt-key is deprecated)
+        "curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.29/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg",
+
+        # Add Kubernetes repository
+        'echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.29/deb/ /" > /etc/apt/sources.list.d/kubernetes.list',
+
+        # Install Kubernetes components
         "apt-get update && apt-get install -y kubelet kubeadm kubectl",
+
+        # Hold packages at current version
+        "apt-mark hold kubelet kubeadm kubectl",
     ]
+
     for cmd in commands:
         try:
             run_command(cmd)
         except K8sSetupError as e:
             logging.critical(f"Failed to install prerequisites: {str(e)}")
             raise
+
+    logging.info("Prerequisites installed successfully")
 
 
 def disable_swap() -> None:
@@ -168,8 +225,12 @@ def configure_kubectl():
     kube_dir = f"{os.environ['HOME']}/.kube"
     try:
         os.makedirs(kube_dir, exist_ok=True)
-        run_command(f"cp -i /etc/kubernetes/admin.conf {kube_dir}/config")
+        # Fix: Remove -i flag to avoid interactive prompt
+        run_command(f"cp /etc/kubernetes/admin.conf {kube_dir}/config")
         run_command(f"chown $(id -u):$(id -g) {kube_dir}/config")
+        # Set proper permissions
+        os.chmod(f"{kube_dir}/config", 0o600)
+        logging.info("kubectl configured successfully")
     except Exception as e:
         logging.critical(f"Failed to configure kubectl: {str(e)}")
         raise K8sSetupError(f"Failed to configure kubectl: {str(e)}")

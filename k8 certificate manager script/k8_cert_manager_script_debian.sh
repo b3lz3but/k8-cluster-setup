@@ -1,9 +1,11 @@
 #!/bin/bash
 
-# Kubernetes Certificate Management Script
+# Kubernetes Certificate Management Script for Debian/Ubuntu
 # This script generates, renews, verifies, and backs up Kubernetes certificates for your cluster nodes interactively.
+# Version: 2.0
+# Last Updated: 2025
 
-set -e
+set -euo pipefail  # Exit on error, undefined variables, and pipe failures
 
 # Variables
 date=$(date +"%Y-%m-%d %H:%M:%S")
@@ -13,8 +15,16 @@ log_file="/var/log/k8s_cert_management.log"
 backup_dir="/etc/kubernetes/pki/backup"
 expiration_warning_days=30
 retention_days=90
-current_context=$(kubectl config current-context)
 config_file="/etc/k8s_cert_script.conf"
+
+# Initialize current_context only when needed (lazy evaluation)
+get_current_context() {
+    if command -v kubectl &> /dev/null && kubectl config current-context &> /dev/null; then
+        kubectl config current-context
+    else
+        echo "unknown"
+    fi
+}
 
 # Function to log messages to the console and log file
 log() {
@@ -35,11 +45,21 @@ load_config() {
 # Function to create a backup of current certificates
 backup_certs() {
     log "Creating a backup of current certificates..."
+
+    # Validate that certificate directories exist
+    if [ ! -d "$cfg_dir" ]; then
+        log "ERROR: Certificate directory $cfg_dir does not exist. Cannot backup."
+        exit 1
+    fi
+
     backup_path="$backup_dir/$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$backup_path"
-    # Use rsync for efficient and robust copying
-    if rsync -a $cfg_dir/ "$backup_path"; then
+
+    # Fix: Quote variable to handle spaces and special characters
+    if rsync -a "$cfg_dir/" "$backup_path/"; then
         log "Backup completed successfully. Certificates saved in $backup_path"
+        # Set proper permissions
+        chmod 700 "$backup_path"
     else
         log "ERROR: Failed to create a backup of certificates. Exiting..."
         exit 1
@@ -125,19 +145,33 @@ renew_certs() {
 # Function to verify certificate expiration dates
 verify_certs() {
     log "Verifying certificate expiration dates..."
+
+    # Validate certificate directories exist
+    if [ ! -d "$cfg_dir" ] || [ ! -d "$etcd_dir" ]; then
+        log "ERROR: Certificate directories do not exist."
+        return 1
+    fi
+
     # Loop through each certificate and check its expiration date
-    for cert in $cfg_dir/*.crt $etcd_dir/*.crt; do
-        expiration_date=$(openssl x509 -noout -enddate -in "$cert" | cut -d'=' -f2)
-        expiration_epoch=$(date -d "$expiration_date" +%s)
+    for cert in "$cfg_dir"/*.crt "$etcd_dir"/*.crt; do
+        # Skip if no certificates found
+        [ -f "$cert" ] || continue
+
+        if ! expiration_date=$(openssl x509 -noout -enddate -in "$cert" 2>/dev/null | cut -d'=' -f2); then
+            log "ERROR: Failed to read certificate: $(basename "$cert")"
+            continue
+        fi
+
+        expiration_epoch=$(date -d "$expiration_date" +%s 2>/dev/null || echo "0")
         current_epoch=$(date +%s)
         days_until_expiration=$(( (expiration_epoch - current_epoch) / 86400 ))
 
-        log "Certificate: $(basename $cert) expires on $expiration_date (in $days_until_expiration days)"
+        log "Certificate: $(basename "$cert") expires on $expiration_date (in $days_until_expiration days)"
 
         # Warn if the certificate is expiring soon
-        if [ $days_until_expiration -le $expiration_warning_days ]; then
-            log "WARNING: Certificate $(basename $cert) expires in $days_until_expiration days. Consider renewing it soon."
-            send_notification "WARNING: Certificate $(basename $cert) expires in $days_until_expiration days."
+        if [ "$days_until_expiration" -le "$expiration_warning_days" ]; then
+            log "WARNING: Certificate $(basename "$cert") expires in $days_until_expiration days. Consider renewing it soon."
+            send_notification "WARNING: Certificate $(basename "$cert") expires in $days_until_expiration days."
         fi
     done
 }
@@ -145,13 +179,23 @@ verify_certs() {
 # Function to check certificate health
 check_cert_health() {
     log "Checking certificate health..."
+
+    # Validate certificate directories exist
+    if [ ! -d "$cfg_dir" ] || [ ! -d "$etcd_dir" ]; then
+        log "ERROR: Certificate directories do not exist."
+        return 1
+    fi
+
     # Loop through each certificate and validate it
-    for cert in $cfg_dir/*.crt $etcd_dir/*.crt; do
+    for cert in "$cfg_dir"/*.crt "$etcd_dir"/*.crt; do
+        # Skip if no certificates found
+        [ -f "$cert" ] || continue
+
         if ! openssl x509 -noout -text -in "$cert" 2>> "$log_file"; then
-            log "ERROR: Certificate $(basename $cert) is not valid."
-            send_notification "ERROR: Certificate $(basename $cert) is not valid."
+            log "ERROR: Certificate $(basename "$cert") is not valid."
+            send_notification "ERROR: Certificate $(basename "$cert") is not valid."
         else
-            log "Certificate $(basename $cert) is valid."
+            log "Certificate $(basename "$cert") is valid."
         fi
     done
     log "Certificate health check completed."
@@ -160,27 +204,51 @@ check_cert_health() {
 # Function to send notifications (extensible for multiple channels)
 send_notification() {
     message="$1"
-    # Email notification
-    echo "$message" | mail -s "Kubernetes Certificate Alert" admin@example.com
-    # Slack notification (example integration)
-    if [ -n "$SLACK_WEBHOOK_URL" ]; then
-        curl -X POST -H 'Content-type: application/json' --data "{\"text\": \"$message\"}" "$SLACK_WEBHOOK_URL"
+
+    # Email notification (only if mail command is available)
+    if command -v mail &> /dev/null; then
+        echo "$message" | mail -s "Kubernetes Certificate Alert" admin@example.com 2>/dev/null || \
+            log "WARNING: Failed to send email notification"
+    else
+        log "INFO: mail command not available, skipping email notification"
     fi
+
+    # Slack notification (example integration)
+    if [ -n "${SLACK_WEBHOOK_URL:-}" ]; then
+        curl -X POST -H 'Content-type: application/json' \
+            --data "{\"text\": \"$message\"}" \
+            "$SLACK_WEBHOOK_URL" &> /dev/null || \
+            log "WARNING: Failed to send Slack notification"
+    fi
+
     # Microsoft Teams notification (example integration)
-    if [ -n "$TEAMS_WEBHOOK_URL" ]; then
-        curl -H 'Content-Type: application/json' -d "{\"text\": \"$message\"}" "$TEAMS_WEBHOOK_URL"
+    if [ -n "${TEAMS_WEBHOOK_URL:-}" ]; then
+        curl -H 'Content-Type: application/json' \
+            -d "{\"text\": \"$message\"}" \
+            "$TEAMS_WEBHOOK_URL" &> /dev/null || \
+            log "WARNING: Failed to send Teams notification"
     fi
 }
 
 # Function to display detailed certificate information
 detailed_cert_info() {
     log "Displaying detailed certificate information..."
+
+    # Validate certificate directories exist
+    if [ ! -d "$cfg_dir" ] || [ ! -d "$etcd_dir" ]; then
+        log "ERROR: Certificate directories do not exist."
+        return 1
+    fi
+
     # Loop through each certificate and display detailed information
-    for cert in $cfg_dir/*.crt $etcd_dir/*.crt; do
+    for cert in "$cfg_dir"/*.crt "$etcd_dir"/*.crt; do
+        # Skip if no certificates found
+        [ -f "$cert" ] || continue
+
         if ! openssl x509 -in "$cert" -text -noout 2>> "$log_file"; then
-            log "ERROR: Failed to parse certificate: $(basename $cert). Check log file for details."
+            log "ERROR: Failed to parse certificate: $(basename "$cert"). Check log file for details."
         else
-            log "Details for certificate: $(basename $cert)"
+            log "Details for certificate: $(basename "$cert")"
             openssl x509 -in "$cert" -text -noout | tee -a "$log_file"
         fi
     done
@@ -189,18 +257,40 @@ detailed_cert_info() {
 
 # Function to check if required commands are available
 check_dependencies() {
-    local dependencies=("kubectl" "kubeadm" "openssl" "rsync" "mail" "curl")
-    for cmd in "${dependencies[@]}"; do
-        if ! command -v $cmd &> /dev/null; then
-            log "ERROR: $cmd is not installed. Please install it and try again."
-            exit 1
+    local required_dependencies=("kubectl" "kubeadm" "openssl" "rsync" "curl")
+    local optional_dependencies=("mail")
+    local missing_required=()
+
+    # Check required dependencies
+    for cmd in "${required_dependencies[@]}"; do
+        if ! command -v "$cmd" &> /dev/null; then
+            missing_required+=("$cmd")
         fi
     done
+
+    if [ ${#missing_required[@]} -gt 0 ]; then
+        log "ERROR: Required dependencies missing: ${missing_required[*]}"
+        log "Please install them and try again."
+        exit 1
+    fi
+
+    # Check optional dependencies
+    for cmd in "${optional_dependencies[@]}"; do
+        if ! command -v "$cmd" &> /dev/null; then
+            log "INFO: Optional dependency '$cmd' not found. Some features may be unavailable."
+        fi
+    done
+
+    log "All required dependencies are available."
 }
 
 # Function to display an interactive menu
 interactive_menu() {
     while true; do
+        # Get current context (lazy evaluation)
+        local current_context
+        current_context=$(get_current_context)
+
         # Display menu options to the user
         echo -e "\nKubernetes Certificate Management Script"
         echo "--------------------------------------"

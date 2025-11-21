@@ -10,13 +10,32 @@ import ipaddress
 import re
 import socket
 import platform
-from typing import Dict
+import signal
+import time
+from typing import Dict, Optional
+from datetime import datetime
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[logging.StreamHandler(), logging.FileHandler("k8s_setup.log")],
 )
+
+# Global flag for graceful shutdown
+shutdown_requested = False
+
+
+def signal_handler(signum, frame):
+    """Handle shutdown signals gracefully"""
+    global shutdown_requested
+    shutdown_requested = True
+    logging.warning(f"Received signal {signum}. Initiating graceful shutdown...")
+    sys.exit(1)
+
+
+# Register signal handlers
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
 
 
 class K8sSetupError(Exception):
@@ -179,6 +198,7 @@ class ContainerRuntime:
         with open("/etc/containerd/config.toml", "r") as f:
             config = f.read()
 
+        # Fix: Update SystemdCgroup setting and write back to file
         config = re.sub(
             r'(\[plugins\."io\.containerd\.grpc\.v1\.cri"\.containerd\.runtimes\.runc\.options\].*\n\s*)SystemdCgroup = false',
             r"\1SystemdCgroup = true",
@@ -186,12 +206,21 @@ class ContainerRuntime:
             flags=re.DOTALL,
         )
 
+        with open("/etc/containerd/config.toml", "w") as f:
+            f.write(config)
+
+        # Restart containerd to apply changes
+        run_command("systemctl restart containerd")
+        run_command("systemctl enable containerd")
+
 
 class K8sCluster:
     def __init__(self, config: Dict):
         self.config = config
         self.system_info = SystemInfo()
-        self.pkg_mgr = PackageManager(self.system_info.distro)
+        # Fix: Extract distro ID properly from the distro dict
+        distro_id = self.system_info.distro.get('ID', 'unknown').lower()
+        self.pkg_mgr = PackageManager(distro_id)
         self.container_runtime = ContainerRuntime(self.pkg_mgr)
 
     def check_prerequisites(self):
@@ -338,40 +367,139 @@ class K8sCluster:
 
     def setup_monitoring(self):
         """Deploy monitoring stack (Prometheus + Grafana)"""
+        logging.info("Setting up monitoring stack with Prometheus and Grafana...")
+
+        # Add Helm repository
         run_command(
-            "helm repo add prometheus-community https://prometheus-community.github.io/helm-charts"
+            "helm repo add prometheus-community https://prometheus-community.github.io/helm-charts",
+            check=False,
         )
         run_command("helm repo update")
+
+        # Install kube-prometheus-stack with idempotency
         run_command(
-            "helm install prometheus prometheus-community/kube-prometheus-stack "
-            "--namespace monitoring --create-namespace"
+            "helm upgrade --install prometheus prometheus-community/kube-prometheus-stack "
+            "--namespace monitoring --create-namespace "
+            "--set prometheus.prometheusSpec.retention=30d "
+            "--set grafana.adminPassword=admin "
+            "--wait --timeout 10m"
         )
+
+        # Wait for all pods to be ready
+        self._wait_for_pods_ready("monitoring", timeout=600)
+        logging.info("Monitoring stack deployed successfully")
+
+    def _wait_for_pods_ready(self, namespace: str, timeout: int = 300):
+        """Wait for all pods in a namespace to be ready"""
+        logging.info(f"Waiting for pods in namespace {namespace} to be ready...")
+        start_time = time.time()
+
+        while time.time() - start_time < timeout:
+            try:
+                result = run_command(
+                    f"kubectl get pods -n {namespace} --no-headers",
+                    suppress_output=True,
+                    check=False,
+                )
+                if not result:
+                    logging.info("No pods found yet, waiting...")
+                    time.sleep(10)
+                    continue
+
+                lines = result.strip().split("\n")
+                all_ready = True
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        status = parts[2]
+                        if status not in ["Running", "Completed"]:
+                            all_ready = False
+                            break
+
+                if all_ready:
+                    logging.info(f"All pods in namespace {namespace} are ready")
+                    return
+
+                logging.info("Waiting for pods to be ready...")
+                time.sleep(10)
+
+            except Exception as e:
+                logging.warning(f"Error checking pod status: {str(e)}")
+                time.sleep(10)
+
+        raise K8sSetupError(
+            f"Timeout waiting for pods in namespace {namespace} to be ready"
+        )
+
+    def health_check(self):
+        """Perform comprehensive cluster health check"""
+        logging.info("Performing cluster health check...")
+
+        try:
+            # Check nodes
+            nodes_output = run_command("kubectl get nodes -o wide")
+            logging.info(f"Cluster nodes:\n{nodes_output}")
+
+            # Check system pods
+            system_pods = run_command("kubectl get pods -n kube-system")
+            logging.info(f"System pods:\n{system_pods}")
+
+            # Check component status
+            component_status = run_command(
+                "kubectl get --raw='/readyz?verbose'", check=False
+            )
+            logging.info(f"Component status:\n{component_status}")
+
+            logging.info("Cluster health check completed successfully")
+            return True
+
+        except Exception as e:
+            logging.error(f"Health check failed: {str(e)}")
+            return False
 
     def setup_logging(self):
         """Deploy logging stack (EFK)"""
-        run_command("kubectl create namespace logging")
+        logging.info("Setting up logging stack (Elasticsearch, Fluent Bit, Kibana)...")
+
+        # Check if namespace exists
+        result = run_command(
+            "kubectl get namespace logging --no-headers --ignore-not-found",
+            suppress_output=True,
+        )
+        if not result:
+            run_command("kubectl create namespace logging")
+
+        # Add required Helm repositories
+        run_command("helm repo add elastic https://helm.elastic.co", check=False)
+        run_command("helm repo add fluent https://fluent.github.io/helm-charts", check=False)
+        run_command("helm repo update")
+
         # Deploy Elasticsearch
         run_command(
-            "helm install elasticsearch elastic/elasticsearch "
+            "helm upgrade --install elasticsearch elastic/elasticsearch "
             "--namespace logging "
-            "--set replicas=1,resources.requests.cpu=100m,resources.requests.memory=512Mi"
+            "--set replicas=1,resources.requests.cpu=100m,resources.requests.memory=512Mi "
+            "--wait --timeout 10m"
         )
+
         # Deploy Fluent Bit
-        run_command("helm install fluent-bit fluent/fluent-bit --namespace logging")
+        run_command(
+            "helm upgrade --install fluent-bit fluent/fluent-bit "
+            "--namespace logging "
+            "--wait --timeout 5m"
+        )
+
         # Deploy Kibana
         run_command(
-            "helm install kibana elastic/kibana "
+            "helm upgrade --install kibana elastic/kibana "
             "--namespace logging "
-            "--set replicas=1,resources.requests.cpu=100m,resources.requests.memory=512Mi"
+            "--set replicas=1,resources.requests.cpu=100m,resources.requests.memory=512Mi "
+            "--wait --timeout 10m"
         )
-        # Deploy Fluent Bit
-        run_command("helm install fluent-bit fluent/fluent-bit --namespace logging")
-        # Deploy Kibana
-        run_command(
-            "helm install kibana elastic/kibana "
-            "--namespace logging "
-            "--set replicas=1,resources.requests.cpu=100m,resources.requests.memory=512Mi"
-        )
+
+        # Wait for all pods to be ready
+        self._wait_for_pods_ready("logging", timeout=600)
+        logging.info("Logging stack deployed successfully")
 
 
 def run_command(
@@ -382,8 +510,11 @@ def run_command(
     retries: int = 3,
     timeout: int = 300,
 ) -> str:
-    """Execute shell command with retries and timeout"""
+    """Execute shell command with retries and exponential backoff"""
     for attempt in range(retries):
+        if shutdown_requested:
+            raise K8sSetupError("Shutdown requested, aborting command execution")
+
         try:
             result = subprocess.run(
                 cmd,
@@ -394,25 +525,41 @@ def run_command(
                 text=True,
                 timeout=timeout,
             )
-            if not suppress_output:
+            if not suppress_output and result.stdout:
                 logging.info(result.stdout)
             return result.stdout.strip()
-        except subprocess.TimeoutExpired:
-            logging.error(f"Command timed out after {timeout} seconds")
+
+        except subprocess.TimeoutExpired as e:
+            logging.error(f"Command timed out after {timeout} seconds: {cmd}")
             if attempt == retries - 1:
-                raise K8sSetupError("Command repeatedly timed out")
+                raise K8sSetupError(f"Command repeatedly timed out: {cmd}")
+            wait_time = 2 ** attempt
+            logging.info(f"Retrying in {wait_time} seconds...")
+            time.sleep(wait_time)
+
+        except subprocess.CalledProcessError as e:
+            logging.error(f"Command failed with exit code {e.returncode}: {e.stderr}")
+            if attempt == retries - 1:
+                if check:
+                    raise K8sSetupError(f"Command failed after {retries} attempts: {cmd}")
+                return ""
+            wait_time = 2 ** attempt
+            logging.info(f"Retrying in {wait_time} seconds...")
+            time.sleep(wait_time)
+
         except OSError as e:
-            logging.error(f"OS error: {str(e)}")
+            logging.error(f"OS error executing command: {str(e)}")
             if attempt == retries - 1:
-                raise K8sSetupError(f"OS error after {retries} attempts")
+                raise K8sSetupError(f"OS error after {retries} attempts: {str(e)}")
+            time.sleep(2 ** attempt)
+
         except Exception as e:
-            logging.error(f"Unexpected error: {str(e)}")
+            logging.error(f"Unexpected error executing command: {str(e)}")
             if attempt == retries - 1:
-                raise K8sSetupError(f"Unexpected error after {retries} attempts")
-        except Exception as e:
-            logging.error(f"Unexpected error: {str(e)}")
-            if attempt == retries - 1:
-                raise K8sSetupError(f"Unexpected error after {retries} attempts")
+                raise K8sSetupError(f"Unexpected error after {retries} attempts: {str(e)}")
+            time.sleep(2 ** attempt)
+
+    return ""
 
 
 def parse_args():
@@ -480,6 +627,10 @@ def main():
             logging.info("Initializing master node...")
             output = cluster.initialize_master()
 
+            # Perform health check after initialization
+            if not cluster.health_check():
+                logging.warning("Initial health check failed, but continuing...")
+
             if config.get("enable_monitoring", False):
                 logging.info("Setting up monitoring stack...")
                 cluster.setup_monitoring()
@@ -488,6 +639,10 @@ def main():
                 logging.info("Setting up logging stack...")
                 cluster.setup_logging()
 
+            # Final health check
+            cluster.health_check()
+
+            # Extract and save join command
             join_cmd = re.search(
                 r"kubeadm join .+\n\s+--discovery-token-ca-cert-hash .+",
                 output,
@@ -498,6 +653,8 @@ def main():
                     f.write(join_cmd.group())
                 os.chmod("join-command.sh", 0o600)
                 logging.info("Join command saved to join-command.sh")
+            else:
+                logging.warning("Could not extract join command from output")
 
         elif args.role == "worker":
             if not args.join_command:
@@ -505,7 +662,11 @@ def main():
             logging.info("Joining worker node to cluster...")
             run_command(args.join_command)
 
-        logging.info("Setup completed successfully!")
+            # Wait for node to be ready
+            time.sleep(30)
+            logging.info("Worker node joined successfully!")
+
+        logging.info("✓ Setup completed successfully!")
 
     except K8sSetupError as e:
         logging.error(f"Setup failed: {str(e)}")
