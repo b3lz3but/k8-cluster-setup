@@ -17,8 +17,9 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s]: %(message)s"
 )
 
-# Global flag for graceful shutdown
+# Global flags
 shutdown_requested = False
+dry_run_mode = False
 
 
 def signal_handler(signum, frame):
@@ -66,15 +67,22 @@ def run_command(
     command: str, suppress_output: bool = False, retries: int = 3, timeout: int = 300
 ) -> str:
     """
-    Run shell command with retry logic and exponential backoff
+    Run shell command with retry logic, exponential backoff, and dry-run support
     Returns command output if successful
     Raises K8sSetupError after all retries fail
     """
+    global dry_run_mode
+
     if not isinstance(command, str) or not command.strip():
         raise ValueError("Invalid command: must be a non-empty string")
 
     if shutdown_requested:
         raise K8sSetupError("Shutdown requested, aborting command execution")
+
+    # Dry-run mode: only log the command
+    if dry_run_mode:
+        logging.info(f"[DRY-RUN] Would execute: {command}")
+        return ""
 
     for attempt in range(retries):
         try:
@@ -308,13 +316,30 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--role", choices=["master", "worker"], required=True)
     parser.add_argument("--join-command", help="Worker node join command")
     parser.add_argument("--config", default="config.yml", help="Config file path")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without applying them (validation only)",
+    )
     return parser.parse_args()
 
 
 def main():
     """Main function for Kubernetes cluster setup"""
+    global dry_run_mode
+
     try:
         args = parse_arguments()
+
+        # Set dry-run mode
+        dry_run_mode = args.dry_run
+
+        if dry_run_mode:
+            logging.info("\n" + "=" * 60)
+            logging.info("DRY-RUN MODE ENABLED")
+            logging.info("No changes will be made to the system")
+            logging.info("=" * 60 + "\n")
+
         config = load_config(args.config)
         check_system_requirements()
         install_prerequisites()

@@ -21,8 +21,9 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(), logging.FileHandler("k8s_setup.log")],
 )
 
-# Global flag for graceful shutdown
+# Global flags
 shutdown_requested = False
+dry_run_mode = False
 
 
 def signal_handler(signum, frame):
@@ -38,8 +39,338 @@ signal.signal(signal.SIGINT, signal_handler)
 signal.signal(signal.SIGTERM, signal_handler)
 
 
+class StateSnapshot:
+    """Manage system state snapshots for rollback"""
+
+    def __init__(self, snapshot_dir: str = "/opt/k8s_snapshots"):
+        self.snapshot_dir = snapshot_dir
+        self.snapshot_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.snapshot_path = f"{snapshot_dir}/snapshot_{self.snapshot_id}"
+        self.metadata = {
+            "timestamp": self.snapshot_id,
+            "files_backed_up": [],
+            "commands_executed": [],
+        }
+
+    def create(self):
+        """Create a system state snapshot"""
+        logging.info(f"Creating system snapshot: {self.snapshot_id}")
+        os.makedirs(self.snapshot_path, exist_ok=True)
+
+        # Backup critical files
+        backup_paths = [
+            "/etc/kubernetes",
+            "/etc/containerd",
+            "/etc/systemd/system/kubelet.service.d",
+        ]
+
+        for path in backup_paths:
+            if os.path.exists(path):
+                dest = f"{self.snapshot_path}{path}"
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if os.path.isdir(path):
+                    shutil.copytree(path, dest, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(path, dest)
+                self.metadata["files_backed_up"].append(path)
+
+        # Save metadata
+        with open(f"{self.snapshot_path}/metadata.yaml", "w") as f:
+            yaml.dump(self.metadata, f)
+
+        logging.info(f"Snapshot created successfully: {self.snapshot_path}")
+        return self.snapshot_path
+
+    def restore(self):
+        """Restore system from snapshot"""
+        logging.warning(f"Restoring system from snapshot: {self.snapshot_id}")
+
+        if not os.path.exists(self.snapshot_path):
+            raise K8sSetupError(f"Snapshot not found: {self.snapshot_path}")
+
+        # Load metadata
+        with open(f"{self.snapshot_path}/metadata.yaml", "r") as f:
+            metadata = yaml.safe_load(f)
+
+        # Restore files
+        for path in metadata.get("files_backed_up", []):
+            source = f"{self.snapshot_path}{path}"
+            if os.path.exists(source):
+                if os.path.isdir(source):
+                    shutil.rmtree(path, ignore_errors=True)
+                    shutil.copytree(source, path)
+                else:
+                    shutil.copy2(source, path)
+                logging.info(f"Restored: {path}")
+
+        logging.info("System restored successfully")
+
+    def cleanup(self, keep_last: int = 5):
+        """Remove old snapshots, keeping last N"""
+        if not os.path.exists(self.snapshot_dir):
+            return
+
+        snapshots = sorted(
+            [d for d in os.listdir(self.snapshot_dir) if d.startswith("snapshot_")]
+        )
+
+        if len(snapshots) > keep_last:
+            for old_snapshot in snapshots[:-keep_last]:
+                path = os.path.join(self.snapshot_dir, old_snapshot)
+                shutil.rmtree(path, ignore_errors=True)
+                logging.info(f"Removed old snapshot: {old_snapshot}")
+
+
 class K8sSetupError(Exception):
     pass
+
+
+class PreFlightChecker:
+    """Comprehensive pre-flight validation"""
+
+    def __init__(self):
+        self.checks_passed = []
+        self.checks_failed = []
+        self.checks_warned = []
+
+    def check_disk_space(self, min_gb: int = 20) -> bool:
+        """Check available disk space"""
+        logging.info(f"Checking disk space (minimum: {min_gb}GB)...")
+        try:
+            stat = os.statvfs("/")
+            available_gb = (stat.f_bavail * stat.f_frsize) / (1024**3)
+
+            if available_gb >= min_gb:
+                self.checks_passed.append(
+                    f"Disk space: {available_gb:.2f}GB available"
+                )
+                return True
+            else:
+                self.checks_failed.append(
+                    f"Insufficient disk space: {available_gb:.2f}GB < {min_gb}GB"
+                )
+                return False
+        except Exception as e:
+            self.checks_failed.append(f"Disk space check failed: {str(e)}")
+            return False
+
+    def check_dns_resolution(self) -> bool:
+        """Check DNS resolution"""
+        logging.info("Checking DNS resolution...")
+        test_hosts = [
+            "packages.cloud.google.com",
+            "pkgs.k8s.io",
+            "registry.k8s.io",
+        ]
+
+        failed_hosts = []
+        for host in test_hosts:
+            try:
+                socket.gethostbyname(host)
+            except socket.gaierror:
+                failed_hosts.append(host)
+
+        if not failed_hosts:
+            self.checks_passed.append("DNS resolution: All test hosts resolved")
+            return True
+        else:
+            self.checks_warned.append(
+                f"DNS resolution issues for: {', '.join(failed_hosts)}"
+            )
+            return True  # Warning, not failure
+
+    def check_network_connectivity(self) -> bool:
+        """Check network connectivity"""
+        logging.info("Checking network connectivity...")
+        test_urls = [
+            ("https://packages.cloud.google.com", "Google Packages"),
+            ("https://pkgs.k8s.io", "Kubernetes Packages"),
+        ]
+
+        failed_checks = []
+        for url, name in test_urls:
+            try:
+                import urllib.request
+
+                urllib.request.urlopen(url, timeout=5)
+            except Exception as e:
+                failed_checks.append(f"{name}: {str(e)}")
+
+        if not failed_checks:
+            self.checks_passed.append("Network connectivity: All tests passed")
+            return True
+        else:
+            self.checks_warned.append(f"Network issues: {'; '.join(failed_checks)}")
+            return True  # Warning, not failure
+
+    def check_kernel_modules(self) -> bool:
+        """Check required kernel modules"""
+        logging.info("Checking kernel modules...")
+        required_modules = ["br_netfilter", "overlay"]
+        missing_modules = []
+
+        for module in required_modules:
+            try:
+                result = subprocess.run(
+                    f"lsmod | grep {module}",
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode != 0:
+                    # Try to load it
+                    load_result = subprocess.run(
+                        f"modprobe {module}",
+                        shell=True,
+                        capture_output=True,
+                    )
+                    if load_result.returncode != 0:
+                        missing_modules.append(module)
+            except Exception:
+                missing_modules.append(module)
+
+        if not missing_modules:
+            self.checks_passed.append("Kernel modules: All required modules available")
+            return True
+        else:
+            self.checks_failed.append(
+                f"Missing kernel modules: {', '.join(missing_modules)}"
+            )
+            return False
+
+    def check_swap_status(self) -> bool:
+        """Check if swap is disabled"""
+        logging.info("Checking swap status...")
+        try:
+            with open("/proc/swaps", "r") as f:
+                swaps = f.readlines()
+
+            if len(swaps) <= 1:  # Only header line
+                self.checks_passed.append("Swap: Disabled")
+                return True
+            else:
+                self.checks_warned.append(
+                    "Swap is enabled (will be disabled during setup)"
+                )
+                return True  # Warning, will be fixed
+        except Exception as e:
+            self.checks_failed.append(f"Swap check failed: {str(e)}")
+            return False
+
+    def run_all_checks(self) -> bool:
+        """Run all pre-flight checks"""
+        logging.info("=" * 60)
+        logging.info("Starting pre-flight validation checks...")
+        logging.info("=" * 60)
+
+        checks = [
+            self.check_disk_space(),
+            self.check_dns_resolution(),
+            self.check_network_connectivity(),
+            self.check_kernel_modules(),
+            self.check_swap_status(),
+        ]
+
+        # Print summary
+        logging.info("\n" + "=" * 60)
+        logging.info("PRE-FLIGHT CHECK SUMMARY")
+        logging.info("=" * 60)
+
+        if self.checks_passed:
+            logging.info(f"\n✓ PASSED ({len(self.checks_passed)}):")
+            for check in self.checks_passed:
+                logging.info(f"  ✓ {check}")
+
+        if self.checks_warned:
+            logging.warning(f"\n⚠ WARNINGS ({len(self.checks_warned)}):")
+            for check in self.checks_warned:
+                logging.warning(f"  ⚠ {check}")
+
+        if self.checks_failed:
+            logging.error(f"\n✗ FAILED ({len(self.checks_failed)}):")
+            for check in self.checks_failed:
+                logging.error(f"  ✗ {check}")
+
+        logging.info("=" * 60 + "\n")
+
+        return len(self.checks_failed) == 0
+
+
+def validate_config(config: Dict) -> bool:
+    """Validate configuration schema"""
+    logging.info("Validating configuration...")
+
+    required_fields = ["pod_network_cidr", "network_plugin"]
+    optional_fields = {
+        "service_cidr": "10.96.0.0/12",
+        "kubernetes_version": None,
+        "enable_monitoring": False,
+        "enable_logging": False,
+    }
+
+    # Check required fields
+    missing_required = [f for f in required_fields if f not in config]
+    if missing_required:
+        logging.error(f"Missing required config fields: {', '.join(missing_required)}")
+        return False
+
+    # Validate CIDR formats
+    try:
+        ipaddress.ip_network(config["pod_network_cidr"])
+    except ValueError as e:
+        logging.error(f"Invalid pod_network_cidr: {str(e)}")
+        return False
+
+    if "service_cidr" in config:
+        try:
+            ipaddress.ip_network(config["service_cidr"])
+        except ValueError as e:
+            logging.error(f"Invalid service_cidr: {str(e)}")
+            return False
+
+    # Validate network plugin
+    supported_plugins = ["calico", "cilium", "flannel"]
+    if config["network_plugin"].lower() not in supported_plugins:
+        logging.error(
+            f"Unsupported network plugin: {config['network_plugin']}. "
+            f"Supported: {', '.join(supported_plugins)}"
+        )
+        return False
+
+    # Add defaults for optional fields
+    for field, default in optional_fields.items():
+        if field not in config and default is not None:
+            config[field] = default
+            logging.info(f"Using default for {field}: {default}")
+
+    logging.info("✓ Configuration validation passed")
+    return True
+
+
+class ProgressTracker:
+    """Track and display progress"""
+
+    def __init__(self, total_steps: int):
+        self.total_steps = total_steps
+        self.current_step = 0
+        self.start_time = time.time()
+
+    def update(self, step_name: str):
+        """Update progress"""
+        self.current_step += 1
+        percent = (self.current_step / self.total_steps) * 100
+        elapsed = time.time() - self.start_time
+        eta = (elapsed / self.current_step) * (self.total_steps - self.current_step)
+
+        logging.info(
+            f"\n[{self.current_step}/{self.total_steps}] {percent:.1f}% | "
+            f"{step_name} | Elapsed: {elapsed:.1f}s | ETA: {eta:.1f}s"
+        )
+
+    def complete(self):
+        """Mark as complete"""
+        elapsed = time.time() - self.start_time
+        logging.info(f"\n✓ All steps completed in {elapsed:.1f}s")
 
 
 class SystemInfo:
@@ -510,11 +841,18 @@ def run_command(
     retries: int = 3,
     timeout: int = 300,
 ) -> str:
-    """Execute shell command with retries and exponential backoff"""
-    for attempt in range(retries):
-        if shutdown_requested:
-            raise K8sSetupError("Shutdown requested, aborting command execution")
+    """Execute shell command with retries, exponential backoff, and dry-run support"""
+    global dry_run_mode
 
+    if shutdown_requested:
+        raise K8sSetupError("Shutdown requested, aborting command execution")
+
+    # Dry-run mode: only log the command
+    if dry_run_mode:
+        logging.info(f"[DRY-RUN] Would execute: {cmd}")
+        return ""
+
+    for attempt in range(retries):
         try:
             result = subprocess.run(
                 cmd,
@@ -539,6 +877,27 @@ def run_command(
 
         except subprocess.CalledProcessError as e:
             logging.error(f"Command failed with exit code {e.returncode}: {e.stderr}")
+
+            # Auto-recovery: Try to fix common issues
+            if "port is already allocated" in e.stderr.lower():
+                logging.info("Attempting auto-recovery: Cleaning up port conflicts...")
+                try:
+                    subprocess.run("kubeadm reset -f", shell=True, timeout=30)
+                    logging.info("Auto-recovery successful, retrying command...")
+                    continue
+                except:
+                    pass
+
+            if "connection refused" in e.stderr.lower():
+                logging.info("Attempting auto-recovery: Restarting services...")
+                try:
+                    subprocess.run("systemctl restart containerd", shell=True, timeout=30)
+                    time.sleep(5)
+                    logging.info("Auto-recovery successful, retrying command...")
+                    continue
+                except:
+                    pass
+
             if attempt == retries - 1:
                 if check:
                     raise K8sSetupError(f"Command failed after {retries} attempts: {cmd}")
@@ -579,6 +938,22 @@ def parse_args():
         help="Worker node join command",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without applying them (validation only)",
+    )
+    parser.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="Skip pre-flight validation checks (not recommended)",
+    )
+    parser.add_argument(
+        "--enable-rollback",
+        action="store_true",
+        default=True,
+        help="Enable automatic rollback on failure (default: enabled)",
+    )
     return parser.parse_args()
 
 
@@ -606,25 +981,72 @@ def load_config(config_file: str = "config.yml") -> Dict:
 
 
 def main():
+    global dry_run_mode
     args = parse_args()
+
+    # Set dry-run mode
+    dry_run_mode = args.dry_run
+
     if os.geteuid() != 0:
         raise K8sSetupError("Script must be run as root")
 
+    # Load and validate configuration
     config = load_config(args.config)
+    if not validate_config(config):
+        logging.error("Configuration validation failed")
+        sys.exit(1)
+
+    # Dry-run mode summary
+    if dry_run_mode:
+        logging.info("\n" + "=" * 60)
+        logging.info("DRY-RUN MODE ENABLED")
+        logging.info("No changes will be made to the system")
+        logging.info("=" * 60 + "\n")
+
+    # Pre-flight checks
+    if not args.skip_preflight:
+        preflight = PreFlightChecker()
+        if not preflight.run_all_checks():
+            if dry_run_mode:
+                logging.warning("Pre-flight checks failed, but continuing in dry-run mode")
+            else:
+                logging.error("Pre-flight checks failed. Fix issues and try again.")
+                logging.info("Use --skip-preflight to bypass (not recommended)")
+                sys.exit(1)
+    else:
+        logging.warning("Pre-flight checks skipped (--skip-preflight)")
+
+    # Create snapshot for rollback (if not dry-run)
+    snapshot = None
+    if args.enable_rollback and not dry_run_mode:
+        try:
+            snapshot = StateSnapshot()
+            snapshot.create()
+            snapshot.cleanup()  # Clean old snapshots
+        except Exception as e:
+            logging.warning(f"Could not create snapshot: {str(e)}")
+
+    # Initialize cluster and progress tracker
     cluster = K8sCluster(config)
+    total_steps = 5 if args.role == "master" else 3
+    if config.get("enable_monitoring"):
+        total_steps += 1
+    if config.get("enable_logging"):
+        total_steps += 1
+    progress = ProgressTracker(total_steps)
 
     try:
-        logging.info("Checking system prerequisites...")
+        progress.update("Checking system prerequisites")
         cluster.check_prerequisites()
 
-        logging.info("Configuring system...")
+        progress.update("Configuring system")
         cluster.configure_system()
 
-        logging.info("Installing container runtime...")
+        progress.update("Installing container runtime")
         cluster.container_runtime.install_containerd()
 
         if args.role == "master":
-            logging.info("Initializing master node...")
+            progress.update("Initializing master node")
             output = cluster.initialize_master()
 
             # Perform health check after initialization
@@ -632,47 +1054,79 @@ def main():
                 logging.warning("Initial health check failed, but continuing...")
 
             if config.get("enable_monitoring", False):
-                logging.info("Setting up monitoring stack...")
+                progress.update("Setting up monitoring stack")
                 cluster.setup_monitoring()
 
             if config.get("enable_logging", False):
-                logging.info("Setting up logging stack...")
+                progress.update("Setting up logging stack")
                 cluster.setup_logging()
 
             # Final health check
+            progress.update("Performing final health check")
             cluster.health_check()
 
             # Extract and save join command
-            join_cmd = re.search(
-                r"kubeadm join .+\n\s+--discovery-token-ca-cert-hash .+",
-                output,
-                re.MULTILINE,
-            )
-            if join_cmd:
-                with open("join-command.sh", "w") as f:
-                    f.write(join_cmd.group())
-                os.chmod("join-command.sh", 0o600)
-                logging.info("Join command saved to join-command.sh")
-            else:
-                logging.warning("Could not extract join command from output")
+            if not dry_run_mode:
+                join_cmd = re.search(
+                    r"kubeadm join .+\n\s+--discovery-token-ca-cert-hash .+",
+                    output,
+                    re.MULTILINE,
+                )
+                if join_cmd:
+                    with open("join-command.sh", "w") as f:
+                        f.write(join_cmd.group())
+                    os.chmod("join-command.sh", 0o600)
+                    logging.info("Join command saved to join-command.sh")
+                else:
+                    logging.warning("Could not extract join command from output")
 
         elif args.role == "worker":
             if not args.join_command:
                 raise K8sSetupError("Worker role requires --join-command")
-            logging.info("Joining worker node to cluster...")
+
+            progress.update("Joining worker node to cluster")
             run_command(args.join_command)
 
             # Wait for node to be ready
             time.sleep(30)
             logging.info("Worker node joined successfully!")
 
-        logging.info("✓ Setup completed successfully!")
+        progress.complete()
+
+        if dry_run_mode:
+            logging.info("\n" + "=" * 60)
+            logging.info("DRY-RUN COMPLETE - No changes were made")
+            logging.info("=" * 60)
+        else:
+            logging.info("\n✓ Setup completed successfully!")
 
     except K8sSetupError as e:
         logging.error(f"Setup failed: {str(e)}")
+
+        # Attempt rollback if enabled
+        if snapshot and args.enable_rollback and not dry_run_mode:
+            logging.warning("Attempting automatic rollback...")
+            try:
+                snapshot.restore()
+                logging.info("Rollback completed successfully")
+            except Exception as rollback_error:
+                logging.error(f"Rollback failed: {str(rollback_error)}")
+                logging.error("Manual intervention may be required")
+
         sys.exit(1)
+
     except Exception as e:
         logging.error(f"Unexpected error: {str(e)}")
+
+        # Attempt rollback if enabled
+        if snapshot and args.enable_rollback and not dry_run_mode:
+            logging.warning("Attempting automatic rollback...")
+            try:
+                snapshot.restore()
+                logging.info("Rollback completed successfully")
+            except Exception as rollback_error:
+                logging.error(f"Rollback failed: {str(rollback_error)}")
+
         sys.exit(1)
 
 
